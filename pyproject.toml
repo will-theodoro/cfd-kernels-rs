@@ -1,0 +1,16 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "cfd-kernels-rs"
+version = "0.1.0"
+description = "High-performance Rust (PyO3 + C-ABI) numerical kernels for CFD, OpenFOAM I/O, Pope/Wu tensor algebra, and TBNN inference."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+dependencies = ["numpy>=1.26.0"]
+
+[tool.maturin]
+features = ["python"]
+module-name = "cfd_kernels_rs"
