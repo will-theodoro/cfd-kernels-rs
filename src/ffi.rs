@@ -87,18 +87,18 @@ pub unsafe extern "C" fn cfd_tbnn_predict_batch(
     let k_slice = slice::from_raw_parts(k_in, n_cells);
     let eps_slice = slice::from_raw_parts(eps_in, n_cells);
 
-    let grad_u: Vec<Mat3> = gu_slice.chunks_exact(9).map(from_flat9).collect();
+    let grad_u: Vec<Mat3> = gu_slice.as_chunks::<9>().0.iter().map(|c| from_flat9(c)).collect();
     let grad_p: Option<Vec<Vec3>> = if grad_p_in.is_null() {
         None
     } else {
         let s = slice::from_raw_parts(grad_p_in, n_cells * 3);
-        Some(s.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect())
+        Some(s.as_chunks::<3>().0.to_vec())
     };
     let grad_k: Option<Vec<Vec3>> = if grad_k_in.is_null() {
         None
     } else {
         let s = slice::from_raw_parts(grad_k_in, n_cells * 3);
-        Some(s.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect())
+        Some(s.as_chunks::<3>().0.to_vec())
     };
 
     let preds = model.predict_batch(

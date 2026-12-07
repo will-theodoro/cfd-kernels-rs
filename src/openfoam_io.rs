@@ -139,19 +139,23 @@ pub fn read_openfoam_internal_field(
 
         return match kind {
             "scalar" => Ok(OpenFoamField::Scalar(nums)),
-            "vector" => Ok(OpenFoamField::Vector(
-                nums.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect(),
-            )),
+            "vector" => Ok(OpenFoamField::Vector(nums.as_chunks::<3>().0.to_vec())),
             "symmTensor" => Ok(OpenFoamField::SymmTensor(
-                nums.chunks_exact(6).map(voigt6_to_mat9).collect(),
+                nums.as_chunks::<6>()
+                    .0
+                    .iter()
+                    .map(|c| voigt6_to_mat9(c))
+                    .collect(),
             )),
             "tensor" => Ok(OpenFoamField::Tensor(
-                nums.chunks_exact(9)
+                nums.as_chunks::<9>()
+                    .0
+                    .iter()
                     .map(|c| {
                         if transpose_tensor {
                             transpose_flat9(c)
                         } else {
-                            [c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8]]
+                            *c
                         }
                     })
                     .collect(),

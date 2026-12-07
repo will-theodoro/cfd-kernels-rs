@@ -66,7 +66,7 @@ jobs:
       - name: Build Python wheel with maturin
         uses: PyO3/maturin-action@v1
         with:
-          args: --release --out dist --find-interpreter
+          args: --release --out dist --interpreter python
 
       - name: Smoke-test compiled wheel in Python
         shell: bash
