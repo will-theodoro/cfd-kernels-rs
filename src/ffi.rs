@@ -14,7 +14,13 @@ pub struct CfdTbnnHandle {
     model: TbnnModel,
 }
 
-/// Load a `tbnn_weights.json` (ABI v1.0) model from disk. Returns NULL on error.
+/// Return packed ABI version (`101` = v1.1).
+#[no_mangle]
+pub extern "C" fn cfd_kernels_abi_version() -> u32 {
+    101
+}
+
+/// Load a `tbnn_weights.json` (ABI v1.0 / v1.1) model from disk. Returns NULL on error.
 ///
 /// # Safety
 /// `json_path` must be a valid NUL-terminated UTF-8 C string.
@@ -43,21 +49,13 @@ pub unsafe extern "C" fn cfd_tbnn_free(handle: *mut CfdTbnnHandle) {
     }
 }
 
-/// Run parallel batch TBNN inference over `n_cells`.
-///
-/// Layouts:
-///   - `grad_u_in`: `n_cells * 9` row-major f64
-///   - `k_in`, `eps_in`: `n_cells` f64
-///   - `grad_p_in`, `grad_k_in`: optional (`NULL` allowed for Pope 5-invariant models), `n_cells * 3`
-///   - `b_total_out`, `b_linear_out`, `b_nonlinear_out`: `n_cells * 9` row-major f64
-///   - `g1_out`: optional (`NULL` allowed), `n_cells` f64
-///
-/// Returns 0 on success, non-zero on invalid arguments.
+/// ABI v1.1 parallel batch TBNN inference over `n_cells` with optional `u_mean`, `nut_eff`, and UQ.
 ///
 /// # Safety
 /// All non-null pointers must point to valid memory of the documented lengths.
 #[no_mangle]
-pub unsafe extern "C" fn cfd_tbnn_predict_batch(
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn cfd_tbnn_predict_batch_v2(
     handle: *const CfdTbnnHandle,
     n_cells: usize,
     grad_u_in: *const f64,
@@ -65,11 +63,15 @@ pub unsafe extern "C" fn cfd_tbnn_predict_batch(
     eps_in: *const f64,
     grad_p_in: *const f64,
     grad_k_in: *const f64,
+    u_mean_in: *const f64,
     enforce_realizability: bool,
     b_total_out: *mut f64,
     b_linear_out: *mut f64,
     b_nonlinear_out: *mut f64,
     g1_out: *mut f64,
+    nut_eff_out: *mut f64,
+    sigma_epi_out: *mut f64,
+    sigma_alea_out: *mut f64,
 ) -> i32 {
     if handle.is_null()
         || grad_u_in.is_null()
@@ -87,7 +89,12 @@ pub unsafe extern "C" fn cfd_tbnn_predict_batch(
     let k_slice = slice::from_raw_parts(k_in, n_cells);
     let eps_slice = slice::from_raw_parts(eps_in, n_cells);
 
-    let grad_u: Vec<Mat3> = gu_slice.as_chunks::<9>().0.iter().map(|c| from_flat9(c)).collect();
+    let grad_u: Vec<Mat3> = gu_slice
+        .as_chunks::<9>()
+        .0
+        .iter()
+        .map(|c| from_flat9(c))
+        .collect();
     let grad_p: Option<Vec<Vec3>> = if grad_p_in.is_null() {
         None
     } else {
@@ -100,6 +107,12 @@ pub unsafe extern "C" fn cfd_tbnn_predict_batch(
         let s = slice::from_raw_parts(grad_k_in, n_cells * 3);
         Some(s.as_chunks::<3>().0.to_vec())
     };
+    let u_mean: Option<Vec<Vec3>> = if u_mean_in.is_null() {
+        None
+    } else {
+        let s = slice::from_raw_parts(u_mean_in, n_cells * 3);
+        Some(s.as_chunks::<3>().0.to_vec())
+    };
 
     let preds = model.predict_batch(
         &grad_u,
@@ -107,17 +120,13 @@ pub unsafe extern "C" fn cfd_tbnn_predict_batch(
         eps_slice,
         grad_p.as_deref(),
         grad_k.as_deref(),
+        u_mean.as_deref(),
         enforce_realizability,
     );
 
     let bt = slice::from_raw_parts_mut(b_total_out, n_cells * 9);
     let bl = slice::from_raw_parts_mut(b_linear_out, n_cells * 9);
     let bn = slice::from_raw_parts_mut(b_nonlinear_out, n_cells * 9);
-    let g1 = if g1_out.is_null() {
-        None
-    } else {
-        Some(slice::from_raw_parts_mut(g1_out, n_cells))
-    };
 
     for (i, pred) in preds.iter().enumerate() {
         let off = i * 9;
@@ -125,12 +134,71 @@ pub unsafe extern "C" fn cfd_tbnn_predict_batch(
         bl[off..off + 9].copy_from_slice(&to_flat9(pred.b_linear));
         bn[off..off + 9].copy_from_slice(&to_flat9(pred.b_nonlinear));
     }
-    if let Some(g1_buf) = g1 {
+    if !g1_out.is_null() {
+        let buf = slice::from_raw_parts_mut(g1_out, n_cells);
         for (i, pred) in preds.iter().enumerate() {
-            g1_buf[i] = pred.g1;
+            buf[i] = pred.g1;
+        }
+    }
+    if !nut_eff_out.is_null() {
+        let buf = slice::from_raw_parts_mut(nut_eff_out, n_cells);
+        for (i, pred) in preds.iter().enumerate() {
+            buf[i] = pred.nut_eff;
+        }
+    }
+    if !sigma_epi_out.is_null() {
+        let buf = slice::from_raw_parts_mut(sigma_epi_out, n_cells);
+        for (i, pred) in preds.iter().enumerate() {
+            buf[i] = pred.sigma_epi;
+        }
+    }
+    if !sigma_alea_out.is_null() {
+        let buf = slice::from_raw_parts_mut(sigma_alea_out, n_cells);
+        for (i, pred) in preds.iter().enumerate() {
+            buf[i] = pred.sigma_alea;
         }
     }
     0
+}
+
+/// ABI v1.0 backward-compatible batch TBNN inference over `n_cells`.
+///
+/// # Safety
+/// All non-null pointers must point to valid memory of the documented lengths.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn cfd_tbnn_predict_batch(
+    handle: *const CfdTbnnHandle,
+    n_cells: usize,
+    grad_u_in: *const f64,
+    k_in: *const f64,
+    eps_in: *const f64,
+    grad_p_in: *const f64,
+    grad_k_in: *const f64,
+    enforce_realizability: bool,
+    b_total_out: *mut f64,
+    b_linear_out: *mut f64,
+    b_nonlinear_out: *mut f64,
+    g1_out: *mut f64,
+) -> i32 {
+    cfd_tbnn_predict_batch_v2(
+        handle,
+        n_cells,
+        grad_u_in,
+        k_in,
+        eps_in,
+        grad_p_in,
+        grad_k_in,
+        std::ptr::null(),
+        enforce_realizability,
+        b_total_out,
+        b_linear_out,
+        b_nonlinear_out,
+        g1_out,
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+    )
 }
 
 /// Project `n_cells` anisotropy tensors (flat 3x3 row-major) into the Lumley realizable triangle.
