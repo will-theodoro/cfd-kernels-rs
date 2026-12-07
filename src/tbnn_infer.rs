@@ -1,7 +1,10 @@
-//! Native Rust TBNN inference engine loading `tbnn_weights.json` (ABI v1.0) from `cfd-torch-labs`.
+//! Native Rust TBNN inference engine loading `tbnn_weights.json` (ABI v1.0 / v1.1) from `cfd-torch-labs`.
 //!
 //! Supports `boussinesq`, `ling_tbnn`, `residual_tbnn`, `heteroscedastic_tbnn`, and
-//! `ensemble_tbnn` with zero LibTorch / Python runtime dependency.
+//! `ensemble_tbnn` with zero LibTorch / Python runtime dependency, including:
+//!   - Wu, Xiao & Paterson (2018) `u_mean` convective pressure scaling
+//!   - Scaling-consistent effective eddy viscosity `nut_eff` (`ling2016` vs `wu2018`)
+//!   - Epistemic (Bessel-corrected 1/(M-1)) & heteroscedastic aleatoric uncertainty (`sigma_epi`, `sigma_alea`).
 
 use std::collections::HashMap;
 use std::fs;
@@ -11,7 +14,7 @@ use rayon::prelude::*;
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::math3x3::{add, scale, Mat3, Vec3, ZERO3};
+use crate::math3x3::{add, frobenius_norm, scale, sub, transpose, Mat3, Vec3, ZERO3};
 use crate::pope_basis::{
     decompose_grad_u, nondimensionalize_grad_p_k, nondimensionalize_sr, normalize_invariant_scalar,
     pope_invariants, pope_tensor_basis, wu2018_invariants, InvariantNorm, ScalingMode,
@@ -22,6 +25,14 @@ use crate::realizability::project_realizable;
 struct FeatureStatsJson {
     mean: Vec<f64>,
     std: Vec<f64>,
+}
+
+fn default_min_log_var() -> f64 {
+    -13.0
+}
+
+fn default_max_log_var() -> f64 {
+    0.0
 }
 
 #[derive(Debug, Deserialize)]
@@ -37,6 +48,10 @@ struct TbnnAbiJson {
     standardize: bool,
     expect_openfoam_grad: bool,
     c_mu: f64,
+    #[serde(default = "default_min_log_var")]
+    min_log_var: f64,
+    #[serde(default = "default_max_log_var")]
+    max_log_var: f64,
     feature_stats: FeatureStatsJson,
     state_dict: HashMap<String, Value>,
 }
@@ -93,6 +108,11 @@ fn silu(x: f64) -> f64 {
 }
 
 #[inline]
+fn sigmoid(x: f64) -> f64 {
+    1.0 / (1.0 + (-x).exp())
+}
+
+#[inline]
 fn apply_act(x: f64, use_silu: bool) -> f64 {
     if use_silu {
         silu(x)
@@ -107,12 +127,13 @@ struct ResidualMember {
     blocks: Vec<ResidualBlock>,
     final_norm: LayerNorm1d,
     head: DenseLayer,
+    log_var_head: Option<DenseLayer>,
     anchor: Vec<f64>,
     use_silu: bool,
 }
 
 impl ResidualMember {
-    fn predict_coeffs(&self, x: &[f64]) -> Vec<f64> {
+    fn forward_encoded(&self, x: &[f64]) -> Vec<f64> {
         let mut h = self.input_proj.forward(x);
         for blk in &self.blocks {
             let normed = blk.norm.forward(&h);
@@ -125,12 +146,25 @@ impl ResidualMember {
                 *hi += *di;
             }
         }
-        let h_norm = self.final_norm.forward(&h);
+        self.final_norm.forward(&h)
+    }
+
+    fn predict_coeffs_and_log_var(
+        &self,
+        x: &[f64],
+        min_log_var: f64,
+        max_log_var: f64,
+    ) -> (Vec<f64>, Option<f64>) {
+        let h_norm = self.forward_encoded(x);
         let mut g = self.head.forward(&h_norm);
         for (gi, ai) in g.iter_mut().zip(self.anchor.iter()) {
             *gi += *ai;
         }
-        g
+        let log_var = self.log_var_head.as_ref().map(|lvh| {
+            let raw = lvh.forward(&h_norm)[0];
+            min_log_var + (max_log_var - min_log_var) * sigmoid(raw)
+        });
+        (g, log_var)
     }
 }
 
@@ -147,6 +181,9 @@ pub struct TbnnPrediction {
     pub b_linear: Mat3,
     pub b_nonlinear: Mat3,
     pub g1: f64,
+    pub nut_eff: f64,
+    pub sigma_epi: f64,
+    pub sigma_alea: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -160,6 +197,8 @@ pub struct TbnnModel {
     pub max_norm: Option<f64>,
     pub standardize: bool,
     pub expect_openfoam_grad: bool,
+    pub min_log_var: f64,
+    pub max_log_var: f64,
     pub mean: Vec<f64>,
     pub std: Vec<f64>,
     weights: ModelWeights,
@@ -220,30 +259,72 @@ fn parse_residual_member(
     }
     let final_norm = parse_layernorm(sd, &p("final_norm"))?;
     let head = parse_dense(sd, &p(head_name))?;
+    let log_var_head = if sd.contains_key(&p("log_var_head.weight")) {
+        Some(parse_dense(sd, &p("log_var_head"))?)
+    } else {
+        None
+    };
     let anchor = parse_vec1d(sd, &p("boussinesq_anchor"))?;
     Ok(ResidualMember {
         input_proj,
         blocks,
         final_norm,
         head,
+        log_var_head,
         anchor,
         use_silu: true,
     })
 }
 
+fn contract_basis(coeffs: &[f64], basis: &[Mat3; 10], n_basis: usize) -> Mat3 {
+    let mut b = ZERO3;
+    for (n, &c) in coeffs.iter().enumerate().take(n_basis.min(10)) {
+        b = add(b, scale(basis[n], c));
+    }
+    b
+}
+
+/// Exact scaling-consistent effective eddy viscosity nu_t^eff matching b_lin = g1 * S_hat = -(nu_t/k) * S.
+pub fn compute_effective_nut(
+    g1: f64,
+    s: Mat3,
+    k: f64,
+    epsilon: f64,
+    scaling: ScalingMode,
+    max_norm: Option<f64>,
+) -> f64 {
+    let eps_floor = 1.0e-12;
+    let k_safe = k.max(eps_floor);
+    let eps_safe = epsilon.max(eps_floor);
+    let pos_neg_g1 = (-g1).max(0.0);
+    let s_norm = frobenius_norm(s);
+
+    match scaling {
+        ScalingMode::Ling2016 => {
+            let tau = k_safe / eps_safe;
+            let cap = match max_norm {
+                Some(m) if m > 0.0 => (m / (tau * s_norm).max(eps_floor)).min(1.0),
+                _ => 1.0,
+            };
+            pos_neg_g1 * cap * k_safe * tau
+        }
+        ScalingMode::Wu2018 => pos_neg_g1 * k_safe / (s_norm + eps_safe / k_safe).max(eps_floor),
+    }
+}
+
 impl TbnnModel {
-    /// Load a TBNN model from a `tbnn_weights.json` (ABI v1.0) file.
+    /// Load a TBNN model from a `tbnn_weights.json` (ABI v1.0 / v1.1) file.
     pub fn from_json_file(path: &Path) -> Result<Self, String> {
         let text = fs::read_to_string(path)
             .map_err(|e| format!("Failed reading '{}': {e}", path.display()))?;
         Self::from_json_str(&text)
     }
 
-    /// Parse a TBNN model from an ABI v1.0 JSON string.
+    /// Parse a TBNN model from an ABI v1.0 / v1.1 JSON string.
     pub fn from_json_str(json_str: &str) -> Result<Self, String> {
         let abi: TbnnAbiJson =
             serde_json::from_str(json_str).map_err(|e| format!("Invalid TBNN JSON ABI: {e}"))?;
-        if abi.schema_version != "1.0" {
+        if abi.schema_version != "1.0" && abi.schema_version != "1.1" {
             return Err(format!("Unsupported schema_version '{}'", abi.schema_version));
         }
 
@@ -318,6 +399,8 @@ impl TbnnModel {
             max_norm: abi.max_norm,
             standardize: abi.standardize,
             expect_openfoam_grad: abi.expect_openfoam_grad,
+            min_log_var: abi.min_log_var,
+            max_log_var: abi.max_log_var,
             mean: abi.feature_stats.mean,
             std: abi.feature_stats.std.into_iter().map(|s| s.max(1.0e-6)).collect(),
             weights,
@@ -347,7 +430,8 @@ impl TbnnModel {
                 let m_f = members.len() as f64;
                 let mut g_avg = vec![0.0; self.n_basis];
                 for mem in members {
-                    let gm = mem.predict_coeffs(inv_std);
+                    let (gm, _) =
+                        mem.predict_coeffs_and_log_var(inv_std, self.min_log_var, self.max_log_var);
                     for (acc, v) in g_avg.iter_mut().zip(gm.iter()) {
                         *acc += *v / m_f;
                     }
@@ -357,7 +441,8 @@ impl TbnnModel {
         }
     }
 
-    /// Predict decomposed anisotropy `(b_total, b_linear, b_nonlinear, g1)` for a single cell.
+    /// Predict decomposed anisotropy, scaling-consistent `nut_eff`, and UQ stds for a single cell.
+    #[allow(clippy::too_many_arguments)]
     pub fn predict_cell(
         &self,
         grad_u: Mat3,
@@ -365,16 +450,23 @@ impl TbnnModel {
         epsilon: f64,
         grad_p: Option<Vec3>,
         grad_k: Option<Vec3>,
+        u_mean: Option<Vec3>,
         enforce_realizability: bool,
     ) -> TbnnPrediction {
-        let (s, r) = decompose_grad_u(grad_u, self.expect_openfoam_grad, true);
+        let g_pope = if self.expect_openfoam_grad {
+            transpose(grad_u)
+        } else {
+            grad_u
+        };
+        let (s, r) = decompose_grad_u(g_pope, false, true);
         let (s_hat, r_hat) = nondimensionalize_sr(s, r, k, epsilon, self.scaling, self.max_norm);
         let basis = pope_tensor_basis(s_hat, r_hat);
 
         let raw_inv: Vec<f64> = if self.is_wu47 {
             let gp = grad_p.unwrap_or([0.0; 3]);
             let gk = grad_k.unwrap_or([0.0; 3]);
-            let (ap, ak) = nondimensionalize_grad_p_k(gp, gk, k, epsilon, None, None, 1.0);
+            let (ap, ak) =
+                nondimensionalize_grad_p_k(gp, gk, k, epsilon, u_mean, Some(g_pope), 1.0);
             wu2018_invariants(s_hat, r_hat, ap, ak).to_vec()
         } else {
             pope_invariants(s_hat, r_hat).to_vec()
@@ -389,27 +481,86 @@ impl TbnnModel {
             features.push(x);
         }
 
-        let coeffs = self.predict_coefficients(&features);
-        let g1 = coeffs[0];
+        let (b_total, g1, sigma_epi, sigma_alea) = match &self.weights {
+            ModelWeights::Residual { members } => {
+                let m = members.len();
+                let mut member_b = Vec::with_capacity(m);
+                let mut g1_sum = 0.0;
+                let mut alea_var_sum = 0.0;
+                let mut has_alea = false;
+
+                for mem in members {
+                    let (gm, lv) = mem.predict_coeffs_and_log_var(
+                        &features,
+                        self.min_log_var,
+                        self.max_log_var,
+                    );
+                    g1_sum += gm[0];
+                    let mut bm = contract_basis(&gm, &basis, self.n_basis);
+                    if enforce_realizability {
+                        bm = project_realizable(bm);
+                    }
+                    member_b.push(bm);
+                    if let Some(log_v) = lv {
+                        alea_var_sum += log_v.exp();
+                        has_alea = true;
+                    }
+                }
+
+                let m_f = m as f64;
+                let mut b_mean = ZERO3;
+                for bm in &member_b {
+                    b_mean = add(b_mean, scale(*bm, 1.0 / m_f));
+                }
+
+                let sigma_epi = if m >= 2 {
+                    let mut sum_sq = 0.0;
+                    for bm in &member_b {
+                        let d = sub(*bm, b_mean);
+                        let fn_d = frobenius_norm(d);
+                        sum_sq += fn_d * fn_d;
+                    }
+                    // Per-element RMS of Bessel-corrected variance: sum_sq / (9 * (M - 1))
+                    (sum_sq / (9.0 * (m_f - 1.0))).max(1.0e-16).sqrt()
+                } else {
+                    0.0
+                };
+
+                let sigma_alea = if has_alea {
+                    (alea_var_sum / m_f).max(1.0e-16).sqrt()
+                } else {
+                    0.0
+                };
+
+                (b_mean, g1_sum / m_f, sigma_epi, sigma_alea)
+            }
+            _ => {
+                let coeffs = self.predict_coefficients(&features);
+                let mut bt = contract_basis(&coeffs, &basis, self.n_basis);
+                if enforce_realizability {
+                    bt = project_realizable(bt);
+                }
+                (bt, coeffs[0], 0.0, 0.0)
+            }
+        };
+
         let b_linear = scale(basis[0], g1);
-        let mut b_nonlinear = ZERO3;
-        for n in 1..self.n_basis.min(coeffs.len()) {
-            b_nonlinear = add(b_nonlinear, scale(basis[n], coeffs[n]));
-        }
-        let mut b_total = add(b_linear, b_nonlinear);
-        if enforce_realizability {
-            b_total = project_realizable(b_total);
-        }
+        let b_nonlinear = sub(b_total, b_linear);
+        let nut_eff = compute_effective_nut(g1, s, k, epsilon, self.scaling, self.max_norm);
 
         TbnnPrediction {
             b_total,
             b_linear,
             b_nonlinear,
             g1,
+            nut_eff,
+            sigma_epi,
+            sigma_alea,
         }
     }
 
     /// Parallel batch inference over N cells using `rayon`.
+    #[allow(clippy::too_many_arguments)]
     pub fn predict_batch(
         &self,
         grad_u: &[Mat3],
@@ -417,6 +568,7 @@ impl TbnnModel {
         epsilon: &[f64],
         grad_p: Option<&[Vec3]>,
         grad_k: Option<&[Vec3]>,
+        u_mean: Option<&[Vec3]>,
         enforce_realizability: bool,
     ) -> Vec<TbnnPrediction> {
         (0..grad_u.len())
@@ -424,7 +576,8 @@ impl TbnnModel {
             .map(|i| {
                 let gp = grad_p.map(|arr| arr[i]);
                 let gk = grad_k.map(|arr| arr[i]);
-                self.predict_cell(grad_u[i], k[i], epsilon[i], gp, gk, enforce_realizability)
+                let um = u_mean.map(|arr| arr[i]);
+                self.predict_cell(grad_u[i], k[i], epsilon[i], gp, gk, um, enforce_realizability)
             })
             .collect()
     }

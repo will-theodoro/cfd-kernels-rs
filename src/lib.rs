@@ -204,14 +204,67 @@ mod tests {
 
         let model = TbnnModel::from_json_str(json).unwrap();
         let grad_u: Mat3 = [[0.2, 0.9, -0.3], [-0.4, -0.1, 0.5], [0.2, -0.7, -0.1]];
-        let pred = model.predict_cell(grad_u, 0.05, 0.05, None, None, false);
+        let pred = model.predict_cell(grad_u, 0.05, 0.05, None, None, None, false);
         let (s, _) = decompose_grad_u(grad_u, false, true);
         assert!(frobenius_norm(sub(pred.b_total, crate::math3x3::scale(s, -0.09))) < 1.0e-12);
+        assert!((pred.nut_eff - 0.09 * 0.05).abs() < 1.0e-12);
 
         // SO(3) rotation check
         let q = rotation_matrix(0.4, -0.9, 1.1);
         let qt = transpose(q);
-        let pred_rot = model.predict_cell(mul(q, mul(grad_u, qt)), 0.05, 0.05, None, None, false);
+        let pred_rot =
+            model.predict_cell(mul(q, mul(grad_u, qt)), 0.05, 0.05, None, None, None, false);
         assert!(max_abs_diff(pred_rot.b_total, mul(q, mul(pred.b_total, qt))) < 1.0e-12);
+    }
+
+    #[test]
+    fn test_pytorch_float64_wu47_ensemble_uq_parity() {
+        let fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("pytorch_parity_fixture.json");
+        let raw = std::fs::read_to_string(&fixture_path)
+            .expect("Missing tests/pytorch_parity_fixture.json");
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let model_json = serde_json::to_string(&parsed["model"]).unwrap();
+        let model = TbnnModel::from_json_str(&model_json).unwrap();
+
+        let ref_obj = &parsed["ref"];
+        let gu: Mat3 = serde_json::from_value(ref_obj["grad_u"].clone()).unwrap();
+        let k: f64 = ref_obj["k"].as_f64().unwrap();
+        let eps: f64 = ref_obj["eps"].as_f64().unwrap();
+        let gp: [f64; 3] = serde_json::from_value(ref_obj["grad_p"].clone()).unwrap();
+        let gk: [f64; 3] = serde_json::from_value(ref_obj["grad_k"].clone()).unwrap();
+        let um: [f64; 3] = serde_json::from_value(ref_obj["u_mean"].clone()).unwrap();
+        let b_ref: Mat3 = serde_json::from_value(ref_obj["b_total"].clone()).unwrap();
+        let g1_ref: f64 = ref_obj["g1"].as_f64().unwrap();
+        let nut_ref: f64 = ref_obj["nut_eff"].as_f64().unwrap();
+        let epi_ref: f64 = ref_obj["sigma_epi"].as_f64().unwrap();
+        let alea_ref: f64 = ref_obj["sigma_alea"].as_f64().unwrap();
+
+        let pred = model.predict_cell(gu, k, eps, Some(gp), Some(gk), Some(um), true);
+        assert!(
+            max_abs_diff(pred.b_total, b_ref) < 1.0e-11,
+            "b_total PyTorch parity mismatch: max_diff={}",
+            max_abs_diff(pred.b_total, b_ref)
+        );
+        assert!((pred.g1 - g1_ref).abs() < 1.0e-11, "g1 mismatch: {} vs {}", pred.g1, g1_ref);
+        assert!(
+            (pred.nut_eff - nut_ref).abs() < 1.0e-11,
+            "nut_eff (wu2018) mismatch: {} vs {}",
+            pred.nut_eff,
+            nut_ref
+        );
+        assert!(
+            (pred.sigma_epi - epi_ref).abs() < 1.0e-11,
+            "sigma_epi mismatch: {} vs {}",
+            pred.sigma_epi,
+            epi_ref
+        );
+        assert!(
+            (pred.sigma_alea - alea_ref).abs() < 1.0e-11,
+            "sigma_alea mismatch: {} vs {}",
+            pred.sigma_alea,
+            alea_ref
+        );
     }
 }
