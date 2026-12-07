@@ -1,44 +1,46 @@
 # CFD Kernels RS (`cfd-kernels-rs`)
 
+[![CI](https://github.com/will-theodoro/cfd-kernels-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/will-theodoro/cfd-kernels-rs/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-**High-performance Rust (`PyO3`/`maturin` + C-ABI) numerical kernels for OpenFOAM field I/O, Pope (1975) / Wu (2018) tensor algebra, and zero-LibTorch TBNN inference.**
+**High-performance Rust (`PyO3`/`maturin` + C-ABI) numerical kernels for parallel OpenFOAM ASCII field I/O, Pope (1975) / Wu (2018) `float64` tensor algebra, Smith (1961) 3×3 eigenvalues, Lumley realizability, and zero-LibTorch TBNN ABI v1.0 inference.**
 
 ---
 
-## Ecosystem Role
+## Implemented Modules
 
-Part of the modular 3-repository CFD + SciML ecosystem built around [`cfd-torch-labs`](https://github.com/will-theodoro/cfd-torch-labs):
-
-1. **[`cfd-torch-labs`](https://github.com/will-theodoro/cfd-torch-labs)** — PyTorch GPU training, mathematical V&V, UQ ensembles, and model export.
-2. **`cfd-kernels-rs` (this repo)** — Pre-compiled cross-platform Python wheels (Windows, Linux, macOS via `maturin`) accelerating CPU-bound bottlenecks + optional C-ABI static library (`cbindgen`) for OpenFOAM C++.
-3. **[`cfd-openfoam-tbnn`](https://github.com/will-theodoro/cfd-openfoam-tbnn)** — OpenFOAM C++ `RASModel` and `tbnnFoam` coupled 3D RANS solvers.
-
----
-
-## Planned High-ROI Modules
-
-| Module | Target Bottleneck | Integration |
+| Module | File | Capabilities |
 | :--- | :--- | :--- |
-| `openfoam_io` | Parallel (`rayon`) ASCII & binary OpenFOAM field parser/writer (10×–50× faster than pure Python regex) | Drop-in accelerator for `cfd-torch-labs/src/io/openfoam.py` |
-| `turbulence_cpu` | `float64` Pope 5 / Wu 47 invariants, 10 basis tensors, Smith (1961) closed-form 3×3 eigenvalues, Lumley projection & `tbnn_weights.json` (ABI v1.0) forward pass | Python (`PyO3`) + C-ABI (`.a`/`.so`) for `cfd-openfoam-tbnn` |
-| `duct_rans_cpu` | Fast CPU iterative/FVM secondary-flow solvers for fine 2D/3D meshes | Optional backend for *a posteriori* validation |
-
-### Numerical Verification Contract
-Every Rust kernel will be CI-verified against PyTorch `float64` reference outputs from `cfd-torch-labs` to `< 1e-12` tolerance across Windows, Linux, and macOS wheels.
-
----
-
-## Roadmap
-
-- [ ] Initialize Cargo workspace + `PyO3` / `maturin` packaging + multi-OS wheel CI (`windows-latest`, `ubuntu-latest`, `macos-latest`)
-- [ ] Implement parallel OpenFOAM ASCII/binary parser (`openfoam_io`)
-- [ ] Implement `float64` Pope/Wu tensor algebra + JSON ABI v1.0 TBNN inference (`turbulence_cpu`) + `cbindgen` C headers
-- [ ] Publish pre-compiled wheel & wire optional `[native]` extra in `cfd-torch-labs`
+| **3×3 Tensor Algebra** | `src/math3x3.rs` | Stack-allocated `f64` matrix/vector algebra (`Mat3`, `Vec3`, deviatoric, skew dual) |
+| **Pope (1975) & Wu (2018)** | `src/pope_basis.rs` | 5 Pope invariants, 10 $SO(3)$-equivariant basis tensors, 47 Wu invariants ($\{S, R, A_p, A_k\}$), `ling2016` & `wu2018` scaling |
+| **Realizability & Smith (1961)** | `src/realizability.rs` | Closed-form trigonometric 3×3 symmetric eigenvalues, Lumley isotropic projection, Banerjee barycentric coordinates |
+| **Parallel OpenFOAM I/O** | `src/openfoam_io.rs` | `rayon`-parallel ASCII `internalField` parser/writer (`scalar`, `vector`, `tensor`, `symmTensor`) with `fvc::grad(U)` transpose |
+| **Native TBNN Inference** | `src/tbnn_infer.rs` | Loads `tbnn_weights.json` (ABI v1.0) from [`cfd-torch-labs`](https://github.com/will-theodoro/cfd-torch-labs) (`boussinesq`, `ling_tbnn`, `residual_tbnn`, `heteroscedastic_tbnn`, `ensemble_tbnn`) |
+| **C-ABI Static Library** | `src/ffi.rs` + `include/cfd_kernels.h` | `extern "C"` exports (`libcfd_kernels_rs.a`) for direct linking inside [`cfd-openfoam-tbnn`](https://github.com/will-theodoro/cfd-openfoam-tbnn) |
+| **Python Bindings** | `src/python_bindings.rs` | `PyO3` + `NumPy` wheels built via `maturin` on Windows, Linux, and macOS |
 
 ---
 
-## Git Workflow
-`feature/*` / `fix/*` → PR → `develop` → PR → `main`.
+## Usage
+
+### Rust Tests & C Static Library
+```bash
+cargo test --verbose
+cargo build --release
+gcc -O2 -Iinclude tests/c_abi_smoke.c target/release/libcfd_kernels_rs.a -lpthread -ldl -lm -o c_abi_smoke
+./c_abi_smoke
+```
+
+### Python Wheel (`maturin`)
+```bash
+maturin develop --release
+python -c "import numpy as np, cfd_kernels_rs as ck; print(dir(ck))"
+```
+
+---
+
+## Ecosystem
+- **[`cfd-torch-labs`](https://github.com/will-theodoro/cfd-torch-labs)** — PyTorch training, mathematical V&V, UQ ensembles & `tbnn_weights.json` export.
+- **[`cfd-openfoam-tbnn`](https://github.com/will-theodoro/cfd-openfoam-tbnn)** — OpenFOAM-11 C++ `tbnnFoam` and coupled `tbnnNonlinearKE` `RASModel`.
 
 Released under the [MIT License](LICENSE).

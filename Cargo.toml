@@ -1,0 +1,28 @@
+[package]
+name = "cfd-kernels-rs"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "High-performance Rust (PyO3 + C-ABI) numerical kernels for OpenFOAM field I/O, Pope/Wu tensor algebra, Lumley realizability, and TBNN inference."
+repository = "https://github.com/will-theodoro/cfd-kernels-rs"
+
+[lib]
+name = "cfd_kernels_rs"
+crate-type = ["rlib", "cdylib", "staticlib"]
+
+[features]
+default = []
+python = ["dep:pyo3", "dep:numpy"]
+
+[dependencies]
+ndarray = "0.16"
+rayon = "1.10"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+pyo3 = { version = "0.23", features = ["extension-module"], optional = true }
+numpy = { version = "0.23", optional = true }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
