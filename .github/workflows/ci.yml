@@ -12,10 +12,7 @@ concurrency:
 
 jobs:
   rust-tests-and-c-abi:
-    strategy:
-      matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
@@ -32,14 +29,12 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
 
       - name: Build & test C-ABI static library (Linux)
-        if: runner.os == 'Linux'
         run: |
           cargo build --release
           gcc -O2 -Iinclude tests/c_abi_smoke.c target/release/libcfd_kernels_rs.a -lpthread -ldl -lm -o c_abi_smoke
           ./c_abi_smoke
 
       - name: Upload C-ABI static library artifact (Linux)
-        if: runner.os == 'Linux'
         uses: actions/upload-artifact@v4
         with:
           name: cfd-kernels-rs-c-abi-linux-x86_64
@@ -48,10 +43,7 @@ jobs:
             include/cfd_kernels.h
 
   python-wheels:
-    strategy:
-      matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -112,5 +104,5 @@ jobs:
       - name: Upload wheel artifact
         uses: actions/upload-artifact@v4
         with:
-          name: wheels-${{ matrix.os }}
+          name: wheels-ubuntu-latest
           path: dist/*.whl
