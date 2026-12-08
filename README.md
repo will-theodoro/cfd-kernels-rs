@@ -31,11 +31,19 @@ gcc -O2 -Iinclude tests/c_abi_smoke.c target/release/libcfd_kernels_rs.a -lpthre
 ./c_abi_smoke
 ```
 
-### Python Wheel (`maturin`)
+### Python Wheel (`maturin` or Prebuilt GitHub Release)
 ```bash
+# Install prebuilt wheel from GitHub Releases (no Rust toolchain required):
+# Download the matching .whl from https://github.com/will-theodoro/cfd-kernels-rs/releases
+pip install cfd_kernels_rs-*.whl
+
+# Or build locally from source:
 maturin develop --release
 python -c "import numpy as np, cfd_kernels_rs as ck; print(dir(ck))"
 ```
+
+### Automated Releases (`v*` Tags)
+Pushing a semantic version tag (e.g., `git tag v0.1.0 && git push origin v0.1.0`) triggers [`.github/workflows/release.yml`](.github/workflows/release.yml), which automatically verifies `cargo test` + `clippy`, builds Python 3.11/3.12 wheels (Linux, Windows, macOS) + `cfd-kernels-rs-c-abi-linux-x86_64.tar.gz` (`lib/libcfd_kernels_rs.a` + `include/cfd_kernels.h`), generates `SHA256SUMS.txt`, and publishes a GitHub Release.
 
 ---
 
