@@ -68,23 +68,45 @@ jobs:
         with:
           args: --release --out dist --interpreter python
 
-      - name: Smoke-test compiled wheel in Python
+      - name: Smoke-test & 100k-cell throughput benchmark on compiled wheel
         shell: bash
         run: |
           python -m pip install --upgrade pip numpy
           python -m pip install --force-reinstall dist/*.whl
           python -c "
-          import numpy as np, cfd_kernels_rs as ck
-          g = np.random.default_rng(0).normal(size=(32, 3, 3))
-          k = np.full(32, 0.05)
-          eps = np.full(32, 0.02)
+          import json, time, numpy as np, cfd_kernels_rs as ck
+          rng = np.random.default_rng(0)
+          n = 100_000
+          g = rng.normal(size=(n, 3, 3))
+          k = np.full(n, 0.05)
+          eps = np.full(n, 0.02)
+          gp = rng.normal(size=(n, 3))
+          gk = rng.normal(size=(n, 3))
+          um = rng.normal(size=(n, 3))
+
+          t0 = time.perf_counter()
           inv, bas = ck.pope_invariants_and_basis(g, k, eps, scaling='wu2018')
-          assert inv.shape == (32, 5) and bas.shape == (32, 10, 3, 3)
-          gp = np.random.default_rng(1).normal(size=(32, 3))
-          gk = np.random.default_rng(2).normal(size=(32, 3))
-          inv47 = ck.compute_wu47_invariants(g, k, eps, gp, gk)
-          assert inv47.shape == (32, 47)
-          print('Wheel smoke test passed! Shapes:', inv.shape, bas.shape, inv47.shape)
+          t1 = time.perf_counter()
+          inv47 = ck.compute_wu47_invariants(g, k, eps, gp, gk, u_mean=um)
+          t2 = time.perf_counter()
+          assert inv.shape == (n, 5) and bas.shape == (n, 10, 3, 3) and inv47.shape == (n, 47)
+          print(f'100k cells Pope-5+basis: {(t1-t0)*1e3:.1f} ms ({n/(t1-t0):,.0f} cells/s)')
+          print(f'100k cells Wu-47 inv:    {(t2-t1)*1e3:.1f} ms ({n/(t2-t1):,.0f} cells/s)')
+
+          # Verify PyTorch float64 parity fixture via Python wheel predict_with_uq
+          fix = json.load(open('tests/pytorch_parity_fixture.json'))
+          open('tmp_model.json', 'w').write(json.dumps(fix['model']))
+          m = ck.TbnnModel.from_json('tmp_model.json')
+          ref = fix['ref']
+          bt, bl, bn, nut, sepi, salea = m.predict_with_uq(
+              np.array([ref['grad_u']]), np.array([ref['k']]), np.array([ref['eps']]),
+              np.array([ref['grad_p']]), np.array([ref['grad_k']]), np.array([ref['u_mean']]), True
+          )
+          assert np.allclose(bt[0], ref['b_total'], atol=1e-11)
+          assert abs(float(nut[0]) - ref['nut_eff']) < 1e-11
+          assert abs(float(sepi[0]) - ref['sigma_epi']) < 1e-11
+          assert abs(float(salea[0]) - ref['sigma_alea']) < 1e-11
+          print('PyTorch <-> Rust wheel float64 UQ parity verified (< 1e-11)!')
           "
 
       - name: Upload wheel artifact

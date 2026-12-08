@@ -93,7 +93,8 @@ fn pope_invariants_and_basis<'py>(
 
 /// Compute Wu, Xiao & Paterson (2018) 47 invariants (N, 47) in parallel.
 #[pyfunction]
-#[pyo3(signature = (grad_u, k, epsilon, grad_p, grad_k, scaling="wu2018", openfoam_transpose=false))]
+#[pyo3(signature = (grad_u, k, epsilon, grad_p, grad_k, u_mean=None, scaling="wu2018", openfoam_transpose=false))]
+#[allow(clippy::too_many_arguments)]
 fn compute_wu47_invariants<'py>(
     py: Python<'py>,
     grad_u: PyReadonlyArray3<'py, f64>,
@@ -101,6 +102,7 @@ fn compute_wu47_invariants<'py>(
     epsilon: PyReadonlyArray1<'py, f64>,
     grad_p: PyReadonlyArray2<'py, f64>,
     grad_k: PyReadonlyArray2<'py, f64>,
+    u_mean: Option<PyReadonlyArray2<'py, f64>>,
     scaling: &str,
     openfoam_transpose: bool,
 ) -> PyResult<Bound<'py, PyArray2<f64>>> {
@@ -132,14 +134,31 @@ fn compute_wu47_invariants<'py>(
     let eps_vec: Vec<f64> = eps_arr.iter().copied().collect();
     let gp_vec: Vec<Vec3> = (0..n).map(|i| [gp_arr[[i, 0]], gp_arr[[i, 1]], gp_arr[[i, 2]]]).collect();
     let gk_vec: Vec<Vec3> = (0..n).map(|i| [gk_arr[[i, 0]], gk_arr[[i, 1]], gk_arr[[i, 2]]]).collect();
+    let um_vec: Option<Vec<Vec3>> = u_mean.map(|a| {
+        let av = a.as_array();
+        (0..n).map(|i| [av[[i, 0]], av[[i, 1]], av[[i, 2]]]).collect()
+    });
 
     let rows: Vec<[f64; 47]> = (0..n)
         .into_par_iter()
         .map(|i| {
-            let (s, r) = decompose_grad_u(gu_vec[i], openfoam_transpose, true);
+            let g_pope = if openfoam_transpose {
+                crate::math3x3::transpose(gu_vec[i])
+            } else {
+                gu_vec[i]
+            };
+            let (s, r) = decompose_grad_u(g_pope, false, true);
             let (sh, rh) = nondimensionalize_sr(s, r, k_vec[i], eps_vec[i], mode, None);
-            let (ap, ak) =
-                nondimensionalize_grad_p_k(gp_vec[i], gk_vec[i], k_vec[i], eps_vec[i], None, None, 1.0);
+            let um = um_vec.as_ref().map(|v| v[i]);
+            let (ap, ak) = nondimensionalize_grad_p_k(
+                gp_vec[i],
+                gk_vec[i],
+                k_vec[i],
+                eps_vec[i],
+                um,
+                Some(g_pope),
+                1.0,
+            );
             wu2018_invariants(sh, rh, ap, ak)
         })
         .collect();
@@ -300,7 +319,8 @@ impl PyTbnnModel {
         Ok(Self { inner })
     }
 
-    #[pyo3(signature = (grad_u, k, epsilon, grad_p=None, grad_k=None, enforce_realizability=true))]
+    #[pyo3(signature = (grad_u, k, epsilon, grad_p=None, grad_k=None, u_mean=None, enforce_realizability=true))]
+    #[allow(clippy::too_many_arguments)]
     fn predict<'py>(
         &self,
         py: Python<'py>,
@@ -309,6 +329,7 @@ impl PyTbnnModel {
         epsilon: PyReadonlyArray1<'py, f64>,
         grad_p: Option<PyReadonlyArray2<'py, f64>>,
         grad_k: Option<PyReadonlyArray2<'py, f64>>,
+        u_mean: Option<PyReadonlyArray2<'py, f64>>,
         enforce_realizability: bool,
     ) -> PyResult<(
         Bound<'py, PyArray3<f64>>,
@@ -339,6 +360,10 @@ impl PyTbnnModel {
             let av = a.as_array();
             (0..n).map(|i| [av[[i, 0]], av[[i, 1]], av[[i, 2]]]).collect()
         });
+        let um_vec: Option<Vec<Vec3>> = u_mean.map(|a| {
+            let av = a.as_array();
+            (0..n).map(|i| [av[[i, 0]], av[[i, 1]], av[[i, 2]]]).collect()
+        });
 
         let preds = self.inner.predict_batch(
             &gu_vec,
@@ -346,6 +371,7 @@ impl PyTbnnModel {
             &eps_vec,
             gp_vec.as_deref(),
             gk_vec.as_deref(),
+            um_vec.as_deref(),
             enforce_realizability,
         );
 
@@ -368,6 +394,93 @@ impl PyTbnnModel {
             bl.into_pyarray(py),
             bn.into_pyarray(py),
             g1.into_pyarray(py),
+        ))
+    }
+
+    /// ABI v1.1 prediction returning `(b_total, b_linear, b_nonlinear, nut_eff, sigma_epi, sigma_alea)`.
+    #[pyo3(signature = (grad_u, k, epsilon, grad_p=None, grad_k=None, u_mean=None, enforce_realizability=true))]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn predict_with_uq<'py>(
+        &self,
+        py: Python<'py>,
+        grad_u: PyReadonlyArray3<'py, f64>,
+        k: PyReadonlyArray1<'py, f64>,
+        epsilon: PyReadonlyArray1<'py, f64>,
+        grad_p: Option<PyReadonlyArray2<'py, f64>>,
+        grad_k: Option<PyReadonlyArray2<'py, f64>>,
+        u_mean: Option<PyReadonlyArray2<'py, f64>>,
+        enforce_realizability: bool,
+    ) -> PyResult<(
+        Bound<'py, PyArray3<f64>>,
+        Bound<'py, PyArray3<f64>>,
+        Bound<'py, PyArray3<f64>>,
+        Bound<'py, PyArray1<f64>>,
+        Bound<'py, PyArray1<f64>>,
+        Bound<'py, PyArray1<f64>>,
+    )> {
+        let gu = grad_u.as_array();
+        let n = gu.shape()[0];
+        let gu_vec: Vec<Mat3> = (0..n)
+            .map(|i| {
+                let mut m = [[0.0; 3]; 3];
+                for r in 0..3 {
+                    for c in 0..3 {
+                        m[r][c] = gu[[i, r, c]];
+                    }
+                }
+                m
+            })
+            .collect();
+        let k_vec: Vec<f64> = k.as_array().iter().copied().collect();
+        let eps_vec: Vec<f64> = epsilon.as_array().iter().copied().collect();
+        let gp_vec: Option<Vec<Vec3>> = grad_p.map(|a| {
+            let av = a.as_array();
+            (0..n).map(|i| [av[[i, 0]], av[[i, 1]], av[[i, 2]]]).collect()
+        });
+        let gk_vec: Option<Vec<Vec3>> = grad_k.map(|a| {
+            let av = a.as_array();
+            (0..n).map(|i| [av[[i, 0]], av[[i, 1]], av[[i, 2]]]).collect()
+        });
+        let um_vec: Option<Vec<Vec3>> = u_mean.map(|a| {
+            let av = a.as_array();
+            (0..n).map(|i| [av[[i, 0]], av[[i, 1]], av[[i, 2]]]).collect()
+        });
+
+        let preds = self.inner.predict_batch(
+            &gu_vec,
+            &k_vec,
+            &eps_vec,
+            gp_vec.as_deref(),
+            gk_vec.as_deref(),
+            um_vec.as_deref(),
+            enforce_realizability,
+        );
+
+        let mut bt = Array3::<f64>::zeros((n, 3, 3));
+        let mut bl = Array3::<f64>::zeros((n, 3, 3));
+        let mut bn = Array3::<f64>::zeros((n, 3, 3));
+        let mut nut = Array1::<f64>::zeros(n);
+        let mut sepi = Array1::<f64>::zeros(n);
+        let mut salea = Array1::<f64>::zeros(n);
+        for (i, p) in preds.into_iter().enumerate() {
+            nut[i] = p.nut_eff;
+            sepi[i] = p.sigma_epi;
+            salea[i] = p.sigma_alea;
+            for r in 0..3 {
+                for c in 0..3 {
+                    bt[[i, r, c]] = p.b_total[r][c];
+                    bl[[i, r, c]] = p.b_linear[r][c];
+                    bn[[i, r, c]] = p.b_nonlinear[r][c];
+                }
+            }
+        }
+        Ok((
+            bt.into_pyarray(py),
+            bl.into_pyarray(py),
+            bn.into_pyarray(py),
+            nut.into_pyarray(py),
+            sepi.into_pyarray(py),
+            salea.into_pyarray(py),
         ))
     }
 }

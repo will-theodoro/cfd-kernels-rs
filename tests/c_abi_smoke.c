@@ -5,6 +5,11 @@
 #include "cfd_kernels.h"
 
 int main(void) {
+    if (cfd_kernels_abi_version() != 101u) {
+        fprintf(stderr, "Unexpected ABI version: %u\n", cfd_kernels_abi_version());
+        return 10;
+    }
+
     /* Verify realizability projection via C-ABI */
     double b_in[9] = {
         1.2, 0.0, 0.0,
@@ -25,13 +30,13 @@ int main(void) {
         return 1;
     }
 
-    /* Verify JSON ABI v1.0 loading & batch prediction via C-ABI */
+    /* Verify JSON ABI v1.1 loading & batch_v2 prediction (with nut_eff & UQ outputs) */
     const char* tmp_json = "c_abi_test_boussinesq.json";
     FILE* f = fopen(tmp_json, "w");
     if (!f) return 2;
     fputs(
         "{"
-        "\"schema_version\":\"1.0\","
+        "\"schema_version\":\"1.1\","
         "\"model_name\":\"boussinesq\","
         "\"invariant_set\":\"pope5\","
         "\"n_invariants\":5,"
@@ -58,16 +63,23 @@ int main(void) {
     double grad_u[9] = {0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
     double k_in[1] = {0.05};
     double eps_in[1] = {0.05};
-    double bt[9], bl[9], bn[9], g1[1];
-    rc = cfd_tbnn_predict_batch(handle, 1, grad_u, k_in, eps_in, NULL, NULL, true, bt, bl, bn, g1);
+    double bt[9], bl[9], bn[9], g1[1], nut[1], sepi[1], salea[1];
+    rc = cfd_tbnn_predict_batch_v2(
+        handle, 1, grad_u, k_in, eps_in, NULL, NULL, NULL, true,
+        bt, bl, bn, g1, nut, sepi, salea
+    );
     cfd_tbnn_free(handle);
     remove(tmp_json);
 
-    if (rc != 0 || fabs(g1[0] - (-0.09)) > 1e-12 || fabs(bt[1] - (-0.045)) > 1e-9) {
-        fprintf(stderr, "Unexpected C-ABI TBNN output: rc=%d g1=%g bt[1]=%g\n", rc, g1[0], bt[1]);
+    double expected_nut = 0.09 * 0.05 * 0.05 / 0.05;
+    if (rc != 0 || fabs(g1[0] - (-0.09)) > 1e-12 || fabs(bt[1] - (-0.045)) > 1e-9
+        || fabs(nut[0] - expected_nut) > 1e-12 || sepi[0] != 0.0 || salea[0] != 0.0) {
+        fprintf(stderr, "Unexpected C-ABI v2 output: rc=%d g1=%g bt[1]=%g nut=%g\n",
+                rc, g1[0], bt[1], nut[0]);
         return 4;
     }
 
-    printf("C-ABI smoke test passed cleanly! (g1=%.4f, b_xy=%.6f)\n", g1[0], bt[1]);
+    printf("C-ABI v1.1 smoke test passed cleanly! (abi=%u, g1=%.4f, nut=%.6f)\n",
+           cfd_kernels_abi_version(), g1[0], nut[0]);
     return 0;
 }
