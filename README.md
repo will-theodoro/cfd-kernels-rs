@@ -43,7 +43,7 @@ python -c "import numpy as np, cfd_kernels_rs as ck; print(dir(ck))"
 ```
 
 ### Automated Releases (`v*` Tags)
-Pushing a semantic version tag (e.g., `git tag v0.1.0 && git push origin v0.1.0`) triggers [`.github/workflows/release.yml`](.github/workflows/release.yml), which automatically verifies `cargo test` + `clippy`, builds Python 3.11/3.12 wheels (Linux, Windows, macOS) + `cfd-kernels-rs-c-abi-linux-x86_64.tar.gz` (`lib/libcfd_kernels_rs.a` + `include/cfd_kernels.h`), generates `SHA256SUMS.txt`, and publishes a GitHub Release.
+Pushing a semantic version tag (e.g., `git tag v0.1.0 && git push origin v0.1.0`) triggers [`.github/workflows/release.yml`](.github/workflows/release.yml), which automatically verifies `cargo test` + `clippy`, builds Linux (`ubuntu-latest`) Python 3.11/3.12 wheels + `cfd-kernels-rs-c-abi-linux-x86_64.tar.gz` (`lib/libcfd_kernels_rs.a` + `include/cfd_kernels.h`), generates `SHA256SUMS.txt`, and publishes a GitHub Release.
 
 ---
 
