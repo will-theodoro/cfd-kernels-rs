@@ -1,6 +1,6 @@
 [package]
 name = "cfd-kernels-rs"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 description = "High-performance Rust (PyO3 + C-ABI) numerical kernels for OpenFOAM field I/O, Pope/Wu tensor algebra, Lumley realizability, and TBNN inference."
