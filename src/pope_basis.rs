@@ -220,7 +220,15 @@ pub fn wu2018_invariants(s: Mat3, r: Mat3, ap: Mat3, ak: Mat3) -> [f64; 47] {
 pub fn normalize_invariant_scalar(val: f64, mode: InvariantNorm) -> f64 {
     match mode {
         InvariantNorm::Rational => val / (1.0 + val.abs()),
-        InvariantNorm::SignedLog => val.signum() * val.abs().ln_1p(),
+        InvariantNorm::SignedLog => {
+            if val > 0.0 {
+                val.ln_1p()
+            } else if val < 0.0 {
+                -(-val).ln_1p()
+            } else {
+                0.0
+            }
+        }
         InvariantNorm::None => val,
     }
 }

@@ -267,4 +267,62 @@ mod tests {
             alea_ref
         );
     }
+
+    #[test]
+    fn test_degenerate_std_sanitization_masks_to_unity() {
+        let json = r#"{
+            "schema_version": "1.1",
+            "model_name": "boussinesq",
+            "invariant_set": "pope5",
+            "n_invariants": 5,
+            "n_basis": 10,
+            "scaling": "ling2016",
+            "invariant_norm": "rational",
+            "max_norm": 10.0,
+            "standardize": true,
+            "expect_openfoam_grad": false,
+            "c_mu": 0.09,
+            "feature_stats": { "mean": [0, 0, 0, 0, 0], "std": [0.5, 1e-12, 0.0, 1e-6, 2.0] },
+            "state_dict": {}
+        }"#;
+        let model = TbnnModel::from_json_str(json).unwrap();
+        assert_eq!(model.std, vec![0.5, 1.0, 1.0, 1.0, 2.0]);
+    }
+
+    #[test]
+    fn test_ling_tbnn_default_leaky_relu_and_stress_conservation_when_g1_positive() {
+        // 1-layer LingTBNN with negative input to verify LeakyReLU(0.01) vs Tanh
+        // and positive g1 > 0 to verify stress-conserving b_linear = 0, b_nonlinear = b_total.
+        let json = r#"{
+            "schema_version": "1.1",
+            "model_name": "ling_tbnn",
+            "invariant_set": "pope5",
+            "n_invariants": 5,
+            "n_basis": 10,
+            "scaling": "ling2016",
+            "invariant_norm": "none",
+            "max_norm": null,
+            "standardize": false,
+            "expect_openfoam_grad": false,
+            "c_mu": 0.09,
+            "feature_stats": { "mean": [0,0,0,0,0], "std": [1,1,1,1,1] },
+            "state_dict": {
+                "backbone.0.weight": [[-1.0, 0.0, 0.0, 0.0, 0.0]],
+                "backbone.0.bias": [-1.0],
+                "head.weight": [[1.0],[0.0],[0.0],[0.0],[0.0],[0.0],[0.0],[0.0],[0.0],[0.0]],
+                "head.bias": [0.25, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            }
+        }"#;
+        let model = TbnnModel::from_json_str(json).unwrap();
+        // With inv = [1.0, ...], pre-act = -2.0 -> LeakyReLU(0.01) = -0.02 -> g1 = 0.25 - 0.02 = 0.23 > 0
+        let g = model.predict_coefficients(&[1.0, 0.0, 0.0, 0.0, 0.0]);
+        assert!((g[0] - 0.23).abs() < 1.0e-14, "Expected LeakyReLU g1=0.23, got {}", g[0]);
+
+        let grad_u: Mat3 = [[0.0, 1.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]];
+        let pred = model.predict_cell(grad_u, 1.0, 1.0, None, None, None, false);
+        assert!(pred.g1 > 0.0);
+        assert_eq!(pred.nut_eff, 0.0);
+        assert_eq!(pred.b_linear, [[0.0; 3]; 3]);
+        assert!(max_abs_diff(pred.b_nonlinear, pred.b_total) < 1.0e-15);
+    }
 }
