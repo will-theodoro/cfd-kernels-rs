@@ -64,21 +64,21 @@ struct TbnnAbiJson {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Activation {
-    SiLU,
-    LeakyReLU,
+    Silu,
+    LeakyRelu,
     Tanh,
-    ReLU,
-    GELU,
+    Relu,
+    Gelu,
 }
 
 impl Activation {
     fn parse(name: Option<&str>, fallback: Self) -> Self {
         match name.map(|s| s.to_ascii_lowercase()).as_deref() {
-            Some("silu" | "swish") => Self::SiLU,
-            Some("leaky_relu" | "leakyrelu") => Self::LeakyReLU,
+            Some("silu" | "swish") => Self::Silu,
+            Some("leaky_relu" | "leakyrelu") => Self::LeakyRelu,
             Some("tanh") => Self::Tanh,
-            Some("relu") => Self::ReLU,
-            Some("gelu") => Self::GELU,
+            Some("relu") => Self::Relu,
+            Some("gelu") => Self::Gelu,
             _ => fallback,
         }
     }
@@ -86,8 +86,8 @@ impl Activation {
     #[inline]
     fn apply(self, x: f64) -> f64 {
         match self {
-            Self::SiLU => x / (1.0 + (-x).exp()),
-            Self::LeakyReLU => {
+            Self::Silu => x / (1.0 + (-x).exp()),
+            Self::LeakyRelu => {
                 if x >= 0.0 {
                     x
                 } else {
@@ -95,8 +95,8 @@ impl Activation {
                 }
             }
             Self::Tanh => x.tanh(),
-            Self::ReLU => x.max(0.0),
-            Self::GELU => {
+            Self::Relu => x.max(0.0),
+            Self::Gelu => {
                 const SQRT_2_OVER_PI: f64 = 0.797_884_560_802_865_4;
                 0.5 * x * (1.0 + (SQRT_2_OVER_PI * (x + 0.044_715 * x * x * x)).tanh())
             }
@@ -440,7 +440,7 @@ impl TbnnModel {
             },
             "ling_tbnn" => {
                 // Faithful Ling et al. (2016) default is LeakyReLU(0.01) when activation is omitted
-                let act = Activation::parse(act_str, Activation::LeakyReLU);
+                let act = Activation::parse(act_str, Activation::LeakyRelu);
                 let mut indices: Vec<usize> = sd
                     .keys()
                     .filter_map(|k| {
@@ -458,19 +458,19 @@ impl TbnnModel {
                 ModelWeights::LingMlp { hidden, head, act }
             }
             "residual_tbnn" => {
-                let act = Activation::parse(act_str, Activation::SiLU);
+                let act = Activation::parse(act_str, Activation::Silu);
                 ModelWeights::Residual {
                     members: vec![parse_residual_member(sd, "", "head", act)?],
                 }
             }
             "heteroscedastic_tbnn" => {
-                let act = Activation::parse(act_str, Activation::SiLU);
+                let act = Activation::parse(act_str, Activation::Silu);
                 ModelWeights::Residual {
                     members: vec![parse_residual_member(sd, "", "coeff_head", act)?],
                 }
             }
             "ensemble_tbnn" => {
-                let act = Activation::parse(act_str, Activation::SiLU);
+                let act = Activation::parse(act_str, Activation::Silu);
                 let mut members = Vec::new();
                 let mut m = 0usize;
                 while sd.contains_key(&format!("members.{m}.input_proj.weight")) {
